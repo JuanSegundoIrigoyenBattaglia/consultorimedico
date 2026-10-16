@@ -1,0 +1,43 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isActiveAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.activo == true;
+    }
+
+    match /turnos/{turnoId} {
+      allow get, list: if isActiveAdmin()
+        || (signedIn() && resource.data.pacienteUid == request.auth.uid);
+
+      // All mutations go through authenticated Cloud Functions, which validate
+      // the booking and update its slot and pending-turn documents atomically.
+      allow create, update, delete: if false;
+    }
+
+    match /turnosOcupados/{slotId} {
+      allow get, list: if signedIn();
+      allow create, update, delete: if false;
+    }
+
+    match /userTurnosPendientes/{uid} {
+      allow get, list: if signedIn() && (uid == request.auth.uid || isActiveAdmin());
+      allow create, update, delete: if false;
+    }
+
+    match /admins/{uid} {
+      allow get: if signedIn() && uid == request.auth.uid;
+      allow list, create, update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
