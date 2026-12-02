@@ -13,6 +13,7 @@ const timeSlots = [
   "15:00", "15:30", "16:00", "16:30", "17:00", "17:30",
 ];
 const clinicTimeZone = "America/Argentina/Buenos_Aires";
+const privacyPolicyVersion = "2026-12-02";
 const brevoApiKey = defineSecret("BREVO_API_KEY");
 const twilioAccountSid = defineSecret("TWILIO_ACCOUNT_SID");
 const twilioAuthToken = defineSecret("TWILIO_AUTH_TOKEN");
@@ -112,6 +113,59 @@ exports.gestionarTurno = onCall(async (request) => {
   return { ok: true };
 });
 
+exports.reprogramarTurnoAdmin = onCall(async (request) => {
+  const adminUid = requireUser(request);
+  const { turnoId } = request.data || {};
+  if (typeof turnoId !== "string" || !turnoId) {
+    throw new HttpsError("invalid-argument", "Falta el turno que querés reprogramar.");
+  }
+
+  const schedule = validateSchedule(request.data);
+  const appointmentRef = db.collection("turnos").doc(turnoId);
+  const replacementRef = db.collection("turnos").doc();
+  const adminRef = db.collection("admins").doc(adminUid);
+
+  await db.runTransaction(async (transaction) => {
+    const [adminSnapshot, appointmentSnapshot] = await Promise.all([
+      transaction.get(adminRef),
+      transaction.get(appointmentRef),
+    ]);
+    if (!adminSnapshot.exists || adminSnapshot.data().activo !== true) {
+      throw new HttpsError("permission-denied", "No tenés permisos administrativos.");
+    }
+    if (!appointmentSnapshot.exists || appointmentSnapshot.data().estado !== "pendiente") {
+      throw new HttpsError("failed-precondition", "El turno ya no está pendiente.");
+    }
+
+    const old = appointmentSnapshot.data();
+    const pendingRef = db.collection("userTurnosPendientes").doc(old.pacienteUid);
+    const newSlotRef = db.collection("turnosOcupados").doc(`${schedule.fecha}_${schedule.horario}`);
+    const [pendingSnapshot, newSlotSnapshot] = await Promise.all([
+      transaction.get(pendingRef),
+      transaction.get(newSlotRef),
+    ]);
+    if (!pendingSnapshot.exists || pendingSnapshot.data().turnoId !== turnoId) {
+      throw new HttpsError("failed-precondition", "No se encontró el turno pendiente actual.");
+    }
+    if (old.fecha === schedule.fecha && old.horario === schedule.horario) {
+      throw new HttpsError("invalid-argument", "Elegí un horario distinto al actual.");
+    }
+    if (newSlotSnapshot.exists) {
+      throw new HttpsError("already-exists", "Ese horario ya está reservado. Elegí otro.");
+    }
+
+    const replacement = { ...old, ...schedule, estado: "pendiente", creadoEn: FieldValue.serverTimestamp() };
+    delete replacement.actualizadoEn;
+    transaction.update(appointmentRef, { estado: "cancelado", actualizadoEn: FieldValue.serverTimestamp() });
+    transaction.delete(db.collection("turnosOcupados").doc(`${old.fecha}_${old.horario}`));
+    transaction.create(newSlotRef, slotRecord(schedule));
+    transaction.create(replacementRef, replacement);
+    transaction.set(pendingRef, pendingRecord(replacementRef.id, schedule, old.pacienteUid));
+  });
+
+  return { id: replacementRef.id };
+});
+
 async function changeAppointmentStatus(turnoId, ownerUid, status, isAdmin, adminUid = null) {
   const appointmentRef = db.collection("turnos").doc(turnoId);
   await db.runTransaction(async (transaction) => {
@@ -153,12 +207,15 @@ function validateAppointment(data) {
   const appointment = data || {};
   const nombre = typeof appointment.nombre === "string" ? appointment.nombre.trim() : "";
   const telefono = typeof appointment.telefono === "string" ? appointment.telefono.trim() : "";
-  const fecha = appointment.fecha;
-  const horario = appointment.horario;
-
   if (!nombre || nombre.length > 120 || !telefono || telefono.length > 40 || appointment.aceptaPrivacidad !== true) {
     throw new HttpsError("invalid-argument", "Completá los datos requeridos y aceptá la política de privacidad.");
   }
+  return { nombre, telefono, ...validateSchedule(appointment), aceptaPrivacidad: true };
+}
+
+function validateSchedule(data) {
+  const fecha = data && data.fecha;
+  const horario = data && data.horario;
   if (typeof fecha !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(fecha) || !isValidCalendarDate(fecha)) {
     throw new HttpsError("invalid-argument", "La fecha no es válida.");
   }
@@ -178,7 +235,7 @@ function validateAppointment(data) {
     throw new HttpsError("failed-precondition", "Ese horario ya pasó.");
   }
 
-  return { nombre, telefono, fecha, horario, aceptaPrivacidad: true };
+  return { fecha, horario };
 }
 
 function isValidCalendarDate(value) {
@@ -216,6 +273,8 @@ function appointmentRecord(appointment, auth) {
     pacienteUid: auth.uid,
     estado: "pendiente",
     creadoEn: FieldValue.serverTimestamp(),
+    aceptaPrivacidadVersion: privacyPolicyVersion,
+    consentimientoEn: FieldValue.serverTimestamp(),
   };
 }
 
@@ -229,6 +288,7 @@ function pendingRecord(turnoId, appointment, uid) {
 
 exports.enviarConfirmacionTurno = onDocumentCreated({
   document: "turnos/{turnoId}",
+  retry: true,
   secrets: [brevoApiKey, twilioAccountSid, twilioAuthToken],
 }, async (event) => {
   const appointment = event.data.data();
@@ -236,6 +296,7 @@ exports.enviarConfirmacionTurno = onDocumentCreated({
 
   await notifyAppointment({
     turnoId: event.params.turnoId,
+    notificationType: "reserva",
     appointment,
     subject: "Solicitud de turno recibida",
     message: `Recibimos tu solicitud para el ${appointment.fecha} a las ${appointment.horario}. El consultorio se pondrá en contacto para confirmar los detalles.`,
@@ -244,6 +305,7 @@ exports.enviarConfirmacionTurno = onDocumentCreated({
 
 exports.enviarCancelacionTurno = onDocumentUpdated({
   document: "turnos/{turnoId}",
+  retry: true,
   secrets: [brevoApiKey, twilioAccountSid, twilioAuthToken],
 }, async (event) => {
   const before = event.data.before.data();
@@ -252,35 +314,58 @@ exports.enviarCancelacionTurno = onDocumentUpdated({
 
   await notifyAppointment({
     turnoId: event.params.turnoId,
+    notificationType: "cancelacion",
     appointment: after,
     subject: "Turno cancelado",
     message: `Tu turno del ${after.fecha} a las ${after.horario} fue cancelado.`,
   });
 });
 
-async function notifyAppointment({ turnoId, appointment, subject, message }) {
+async function notifyAppointment({ turnoId, notificationType, appointment, subject, message }) {
+  const deliveryRef = db.collection("notificacionesTurnos").doc(`${turnoId}_${notificationType}`);
+  const deliverySnapshot = await deliveryRef.get();
+  const deliveredChannels = deliverySnapshot.exists ? deliverySnapshot.data().channels || {} : {};
   const tasks = [];
+  let configuredChannels = 0;
   if (brevoApiKey.value() && appointment.pacienteEmail) {
+    configuredChannels += 1;
+    if (deliveredChannels.email !== "sent") {
     tasks.push({ channel: "email", promise: sendEmail({ appointment, subject, message }) });
+    }
   }
   if (twilioAccountSid.value() && twilioAuthToken.value() && process.env.TWILIO_WHATSAPP_FROM && appointment.telefono) {
+    configuredChannels += 1;
+    if (deliveredChannels.whatsapp !== "sent" && normalizeWhatsAppNumber(appointment.telefono)) {
     tasks.push({ channel: "whatsapp", promise: sendWhatsApp({ appointment, message }) });
+    } else if (deliveredChannels.whatsapp !== "sent") {
+      logger.warn("No se envió WhatsApp porque el teléfono no tiene un formato argentino válido.");
+    }
   }
-  if (!tasks.length) {
+  if (!configuredChannels) {
     logger.warn("No hay proveedor de notificaciones configurado.");
     return;
   }
+  if (!tasks.length) return;
 
   const results = await Promise.allSettled(tasks.map((task) => task.promise));
+  let failedCount = 0;
+  const channelStatuses = {};
   results.forEach((result, index) => {
+    const channel = tasks[index].channel;
+    channelStatuses[channel] = result.status === "fulfilled" ? "sent" : "failed";
     if (result.status === "rejected") {
+      failedCount += 1;
       logger.error("Falló el envío de una notificación de turno.", {
         turnoId,
-        channel: tasks[index].channel,
-        error: result.reason instanceof Error ? result.reason.message : String(result.reason),
+        channel,
+        error: result.reason instanceof Error && /^(BREVO|TWILIO)_HTTP_\d{3}$/.test(result.reason.message)
+          ? result.reason.message
+          : "PROVIDER_REQUEST_FAILED",
       });
     }
   });
+  await deliveryRef.set({ channels: channelStatuses, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  if (failedCount) throw new Error("NOTIFICATION_DELIVERY_FAILED");
 }
 
 async function sendEmail({ appointment, subject, message }) {
@@ -302,7 +387,7 @@ async function sendEmail({ appointment, subject, message }) {
     }),
   });
   if (!response.ok) {
-    throw new Error(`Brevo respondió con estado ${response.status}.`);
+    throw new Error(`BREVO_HTTP_${response.status}`);
   }
 }
 
@@ -326,7 +411,7 @@ async function sendWhatsApp({ appointment, message }) {
     body: form,
   });
   if (!response.ok) {
-    throw new Error(`Twilio respondió con estado ${response.status}.`);
+    throw new Error(`TWILIO_HTTP_${response.status}`);
   }
 }
 

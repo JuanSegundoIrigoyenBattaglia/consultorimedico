@@ -80,6 +80,7 @@ export default function Home() {
   const [isCheckingAvailability, setIsCheckingAvailability] = useState(false);
   const [todayInputValue, setTodayInputValue] = useState("");
   const [editingAppointment, setEditingAppointment] = useState<Appointment | null>(null);
+  const [adminEdit, setAdminEdit] = useState<{ turnoId: string; fecha: string; horario: string } | null>(null);
   const availabilityRequestId = useRef(0);
   const [formData, setFormData] = useState({
     nombre: "",
@@ -137,11 +138,12 @@ export default function Home() {
 
   useEffect(() => {
     const updateToday = () => setTodayInputValue(getClinicDateKey());
-    updateToday();
+    const firstUpdate = window.setTimeout(updateToday, 0);
     const interval = window.setInterval(updateToday, 60_000);
     document.addEventListener("visibilitychange", updateToday);
     return () => {
       window.clearInterval(interval);
+      window.clearTimeout(firstUpdate);
       document.removeEventListener("visibilitychange", updateToday);
     };
   }, []);
@@ -434,6 +436,24 @@ export default function Home() {
     }
   }
 
+  async function handleAdminReschedule(appointment: Appointment) {
+    if (!user || !adminEdit || adminEdit.turnoId !== appointment.id) return;
+    setAdminStatus("Reprogramando turno...");
+    try {
+      const { app } = getFirebaseServices();
+      const reschedule = httpsCallable(getFunctions(app), "reprogramarTurnoAdmin");
+      await reschedule({ turnoId: appointment.id, fecha: adminEdit.fecha, horario: adminEdit.horario });
+      setAdminEdit(null);
+      await loadAdminAppointments();
+      if (user.uid === appointment.pacienteUid) await loadMyAppointments(user.uid);
+      if (formData.fecha === appointment.fecha || formData.fecha === adminEdit.fecha) await loadAvailability();
+      setAdminStatus("Turno reprogramado correctamente.");
+    } catch (error) {
+      console.error("Error al reprogramar turno:", error);
+      setAdminStatus(getFirestoreErrorMessage(error, "adminAction"));
+    }
+  }
+
   return (
     <>
       <header className="site-header">
@@ -668,6 +688,7 @@ export default function Home() {
               <p className="eyebrow">Administracion</p>
               <h2 id="admin-titulo">Turnos reservados</h2>
             </div>
+            <p className="section-note">Podes marcar turnos como atendidos, cancelarlos o reprogramarlos sin perder la reserva si el nuevo horario no está disponible.</p>
             <div className="admin-toolbar">
               <label className="admin-filter" htmlFor="adminDateFilter">
                 Filtrar por fecha
@@ -713,6 +734,25 @@ export default function Home() {
                             >
                               Atendido
                             </button>
+                            {appointment.estado === "pendiente" && (
+                              adminEdit?.turnoId === appointment.id ? (
+                                <>
+                                  <input aria-label="Nueva fecha" type="date" min={todayInputValue} value={adminEdit.fecha}
+                                    onChange={(event) => setAdminEdit({ ...adminEdit, fecha: event.target.value })} />
+                                  <select aria-label="Nuevo horario" value={adminEdit.horario}
+                                    onChange={(event) => setAdminEdit({ ...adminEdit, horario: event.target.value })}>
+                                    <option value="">Horario</option>
+                                    {timeSlots.map((slot) => <option key={slot} value={slot}>{slot}</option>)}
+                                  </select>
+                                  <button className="table-action" type="button" disabled={!adminEdit.fecha || !adminEdit.horario}
+                                    onClick={() => void handleAdminReschedule(appointment)}>Guardar</button>
+                                  <button className="table-action" type="button" onClick={() => setAdminEdit(null)}>Cerrar</button>
+                                </>
+                              ) : (
+                                <button className="table-action" type="button"
+                                  onClick={() => setAdminEdit({ turnoId: appointment.id, fecha: "", horario: "" })}>Reprogramar</button>
+                              )
+                            )}
                             <button
                               className="table-action danger"
                               type="button"

@@ -15,6 +15,8 @@ Aplicacion Next.js con Firebase Authentication, Cloud Firestore y Cloud Function
 - `userTurnosPendientes`: un turno pendiente por UID, apuntando al ID automatico del documento en `turnos`.
 - `admins`: documentos cuyos IDs son UIDs de Firebase Authentication y contienen `activo: true` para habilitar el panel administrativo.
 
+El panel administrativo puede marcar un turno como atendido, cancelarlo o reprogramarlo mediante una Cloud Function autenticada; la reserva nueva y la liberación del horario anterior se realizan en una transacción.
+
 El navegador puede leer solo los turnos propios, disponibilidad sin datos personales y el documento admin propio. Las escrituras de turnos se hacen con funciones autenticadas; las reglas bloquean escrituras directas desde el cliente. Las funciones validan fecha de Buenos Aires, dias laborables, horarios permitidos, disponibilidad y un unico turno pendiente, y aplican cada cambio en una transaccion.
 
 ## Configurar y desplegar Firebase
