@@ -6,139 +6,262 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isAdmin() {
+    function isActiveAdmin() {
       return signedIn()
         && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.activo == true;
     }
 
-    function allowedSlot(slot) {
-      return slot in [
-        "09:00", "09:30", "10:00", "10:30", "11:00", "11:30",
-        "15:00", "15:30", "16:00", "16:30", "17:00", "17:30"
-      ];
+    function slotPath(data) {
+      return /databases/$(database)/documents/turnosOcupados/$(data.fecha + '_' + data.horario);
     }
 
-    function validAppointmentDate(data) {
-      let date = data.fecha;
-      return date is string
-        && date.matches('^\\d{4}-\\d{2}-\\d{2}$')
-        && data.appointmentAt.date() == timestamp.date(int(date[0:4]), int(date[5:7]), int(date[8:10]));
+    function appointmentPath(turnoId) {
+      return /databases/$(database)/documents/turnos/$(turnoId);
     }
 
-    function validAppointmentTime(data) {
-      let parts = data.horario.split(":");
-      return data.appointmentAt.hours() == int(parts[0]) + 3
-        && data.appointmentAt.minutes() == int(parts[1]);
+    function pendingPath(uid) {
+      return /databases/$(database)/documents/userTurnosPendientes/$(uid);
+    }
+
+    function twoDigits(value) {
+      return value < 10 ? '0' + string(value) : string(value);
+    }
+
+    function dateKey(inicio) {
+      return string(inicio.year()) + '-' + twoDigits(inicio.month()) + '-' + twoDigits(inicio.day());
+    }
+
+    function timeKey(inicio) {
+      return twoDigits(inicio.hours() - 3) + ':' + twoDigits(inicio.minutes());
+    }
+
+    function validSchedule(data) {
+      return data.inicio is timestamp
+        && data.inicio > request.time
+        && data.inicio.dayOfWeek() >= 2
+        && data.inicio.dayOfWeek() <= 6
+        && data.inicio.hours() in [12, 13, 14, 18, 19, 20]
+        && data.inicio.minutes() in [0, 30]
+        && data.inicio.toMillis() % 60000 == 0
+        && data.fecha == dateKey(data.inicio)
+        && data.horario == timeKey(data.inicio)
+        && data.horario in [
+          '09:00', '09:30', '10:00', '10:30', '11:00', '11:30',
+          '15:00', '15:30', '16:00', '16:30', '17:00', '17:30'
+        ];
     }
 
     function validAppointment(data) {
       return data.keys().hasAll([
-          "nombre", "telefono", "fecha", "horario", "appointmentAt", "aceptaPrivacidad",
-          "aceptaPrivacidadVersion", "consentimientoEn",
-          "pacienteEmail", "pacienteUid", "estado", "creadoEn"
+          'nombre', 'telefono', 'fecha', 'horario', 'inicio', 'aceptaPrivacidad',
+          'aceptaPrivacidadVersion', 'consentimientoEn', 'pacienteEmail', 'pacienteUid',
+          'estado', 'creadoEn'
         ])
-        && data.nombre is string && data.nombre.size() > 0 && data.nombre.size() <= 120
-        && data.telefono is string && data.telefono.size() >= 8 && data.telefono.size() <= 30
-        && validAppointmentDate(data)
-        && allowedSlot(data.horario)
-        && validAppointmentTime(data)
-        && data.appointmentAt is timestamp
-        && data.appointmentAt > request.time
-        && data.appointmentAt.date().dayOfWeek() >= 2
-        && data.appointmentAt.date().dayOfWeek() <= 6
+        && data.keys().hasOnly([
+          'nombre', 'telefono', 'fecha', 'horario', 'inicio', 'aceptaPrivacidad',
+          'aceptaPrivacidadVersion', 'consentimientoEn', 'pacienteEmail', 'pacienteUid',
+          'estado', 'creadoEn', 'actualizadoEn'
+        ])
+        && data.nombre is string
+        && data.nombre.size() > 0
+        && data.nombre.size() <= 120
+        && data.telefono is string
+        && data.telefono.size() > 0
+        && data.telefono.size() <= 40
         && data.aceptaPrivacidad == true
+        && data.aceptaPrivacidadVersion is string
+        && data.consentimientoEn is timestamp
         && data.pacienteEmail is string
-        && data.estado == "pendiente";
+        && data.pacienteUid is string
+        && data.estado == 'pendiente'
+        && data.creadoEn == request.time
+        && validSchedule(data);
     }
 
-    function pairedWrites(turnoId, uid, date, slot) {
-      let occupiedPath = /databases/$(database)/documents/turnosOcupados/$(date + "_" + slot);
-      let pendingPath = /databases/$(database)/documents/userTurnosPendientes/$(uid);
-      return getAfter(occupiedPath).data.turnoId == turnoId
-        && getAfter(pendingPath).data.turnoId == turnoId
-        && getAfter(pendingPath).data.pacienteUid == uid;
+    function validSlot(data) {
+      return data.keys().hasAll(['fecha', 'horario', 'inicio', 'turnoId', 'pacienteUid', 'creadoEn'])
+        && data.keys().hasOnly(['fecha', 'horario', 'inicio', 'turnoId', 'pacienteUid', 'creadoEn'])
+        && data.turnoId is string
+        && data.pacienteUid is string
+        && data.creadoEn == request.time
+        && validSchedule(data);
     }
 
-    function priorPendingWasReleased(uid) {
-      let pendingPath = /databases/$(database)/documents/userTurnosPendientes/$(uid);
-      return !exists(pendingPath)
-        || (
-          getAfter(pendingPath).data.turnoId != get(pendingPath).data.turnoId
-          && getAfter(
-            /databases/$(database)/documents/turnos/$(get(pendingPath).data.turnoId)
-          ).data.estado == "cancelado"
-        );
+    function validPending(uid, data) {
+      return data.keys().hasAll(['turnoId', 'fecha', 'horario', 'inicio', 'pacienteUid', 'creadoEn'])
+        && data.keys().hasOnly(['turnoId', 'fecha', 'horario', 'inicio', 'pacienteUid', 'creadoEn'])
+        && data.turnoId is string
+        && data.pacienteUid == uid
+        && data.creadoEn == request.time
+        && validSchedule(data);
     }
 
-    function appointmentIsReleased(turnoId) {
-      return getAfter(/databases/$(database)/documents/turnos/$(turnoId)).data.estado in ["cancelado", "atendido"];
+    function linkedSlot(data, turnoId) {
+      return existsAfter(slotPath(data))
+        && getAfter(slotPath(data)).data.turnoId == turnoId
+        && getAfter(slotPath(data)).data.pacienteUid == data.pacienteUid
+        && getAfter(slotPath(data)).data.inicio == data.inicio;
     }
 
-    match /admins/{uid} {
-      allow read: if signedIn() && request.auth.uid == uid;
-      allow write: if false;
+    function linkedPending(data, turnoId) {
+      return existsAfter(pendingPath(data.pacienteUid))
+        && getAfter(pendingPath(data.pacienteUid)).data.turnoId == turnoId
+        && getAfter(pendingPath(data.pacienteUid)).data.fecha == data.fecha
+        && getAfter(pendingPath(data.pacienteUid)).data.horario == data.horario
+        && getAfter(pendingPath(data.pacienteUid)).data.inicio == data.inicio;
+    }
+
+    function replacesOwnPending(data, turnoId) {
+      return exists(pendingPath(data.pacienteUid))
+        && get(pendingPath(data.pacienteUid)).data.pacienteUid == data.pacienteUid
+        && get(pendingPath(data.pacienteUid)).data.turnoId != turnoId
+        && getAfter(pendingPath(data.pacienteUid)).data.turnoId == turnoId
+        && exists(appointmentPath(get(pendingPath(data.pacienteUid)).data.turnoId))
+        && get(appointmentPath(get(pendingPath(data.pacienteUid)).data.turnoId)).data.pacienteUid == data.pacienteUid
+        && getAfter(appointmentPath(get(pendingPath(data.pacienteUid)).data.turnoId)).data.estado == 'cancelado'
+        && !existsAfter(slotPath(get(appointmentPath(get(pendingPath(data.pacienteUid)).data.turnoId)).data));
+    }
+
+    function patientCanCreate(data, turnoId) {
+      return signedIn()
+        && data.pacienteUid == request.auth.uid
+        && data.pacienteEmail == request.auth.token.email
+        && data.aceptaPrivacidadVersion == '2026-12-02'
+        && data.consentimientoEn == request.time
+        && (!exists(pendingPath(data.pacienteUid)) || replacesOwnPending(data, turnoId));
+    }
+
+    function linkedAppointmentAfter(uid, data) {
+      return existsAfter(appointmentPath(data.turnoId))
+        && getAfter(appointmentPath(data.turnoId)).data.pacienteUid == uid
+        && getAfter(appointmentPath(data.turnoId)).data.estado == 'pendiente'
+        && getAfter(appointmentPath(data.turnoId)).data.fecha == data.fecha
+        && getAfter(appointmentPath(data.turnoId)).data.horario == data.horario
+        && getAfter(appointmentPath(data.turnoId)).data.inicio == data.inicio
+        && existsAfter(slotPath(data))
+        && getAfter(slotPath(data)).data.turnoId == data.turnoId
+        && getAfter(slotPath(data)).data.pacienteUid == uid;
+    }
+
+    function pendingPointerMoves(uid, oldTurnoId, oldData) {
+      return getAfter(pendingPath(uid)).data.turnoId != oldTurnoId
+        && existsAfter(appointmentPath(oldTurnoId))
+        && getAfter(appointmentPath(oldTurnoId)).data.estado == 'cancelado'
+        && !existsAfter(slotPath(oldData));
+    }
+
+    function appointmentReleased(turnoId, data) {
+      return !existsAfter(slotPath(data))
+        && (!existsAfter(pendingPath(data.pacienteUid))
+          || getAfter(pendingPath(data.pacienteUid)).data.turnoId != turnoId);
+    }
+
+    function patientCanCancel(turnoId) {
+      return signedIn()
+        && resource.data.pacienteUid == request.auth.uid
+        && resource.data.estado == 'pendiente'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estado', 'actualizadoEn'])
+        && request.resource.data.estado == 'cancelado'
+        && request.resource.data.actualizadoEn == request.time
+        && exists(pendingPath(request.auth.uid))
+        && get(pendingPath(request.auth.uid)).data.turnoId == turnoId
+        && appointmentReleased(turnoId, resource.data);
+    }
+
+    function adminCanChangeStatus(turnoId) {
+      return isActiveAdmin()
+        && resource.data.estado == 'pendiente'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estado', 'actualizadoEn'])
+        && request.resource.data.estado in ['cancelado', 'atendido']
+        && request.resource.data.actualizadoEn == request.time
+        && appointmentReleased(turnoId, resource.data);
+    }
+
+    function ownerCanReleaseSlot(turnoId) {
+      return signedIn()
+        && exists(pendingPath(request.auth.uid))
+        && get(pendingPath(request.auth.uid)).data.turnoId == turnoId
+        && get(appointmentPath(turnoId)).data.pacienteUid == request.auth.uid
+        && get(appointmentPath(turnoId)).data.estado == 'pendiente'
+        && getAfter(appointmentPath(turnoId)).data.estado == 'cancelado'
+        && get(appointmentPath(turnoId)).data.fecha == resource.data.fecha
+        && get(appointmentPath(turnoId)).data.horario == resource.data.horario;
+    }
+
+    function legacyOwnerCanReleaseSlot() {
+      return signedIn()
+        && exists(pendingPath(request.auth.uid))
+        && get(pendingPath(request.auth.uid)).data.fecha == resource.data.fecha
+        && get(pendingPath(request.auth.uid)).data.horario == resource.data.horario
+        && get(appointmentPath(get(pendingPath(request.auth.uid)).data.turnoId)).data.pacienteUid == request.auth.uid
+        && get(appointmentPath(get(pendingPath(request.auth.uid)).data.turnoId)).data.estado == 'pendiente'
+        && getAfter(appointmentPath(get(pendingPath(request.auth.uid)).data.turnoId)).data.estado == 'cancelado';
     }
 
     match /turnos/{turnoId} {
-      allow read: if isAdmin() || (signedIn() && resource.data.pacienteUid == request.auth.uid);
+      allow get, list: if signedIn()
+        && (resource.data.pacienteUid == request.auth.uid || isActiveAdmin());
 
-      allow create: if signedIn()
-        && validAppointment(request.resource.data)
-        && request.resource.data.pacienteUid is string
-        && (request.auth.uid == request.resource.data.pacienteUid || isAdmin())
-        && (!request.resource.data.keys().hasAny(["reemplazaTurnoId"])
-          || (
-            getAfter(/databases/$(database)/documents/turnos/$(request.resource.data.reemplazaTurnoId)).data.pacienteUid == request.resource.data.pacienteUid
-            && getAfter(/databases/$(database)/documents/turnos/$(request.resource.data.reemplazaTurnoId)).data.estado == "cancelado"
-          ))
-        && priorPendingWasReleased(request.resource.data.pacienteUid)
-        && pairedWrites(turnoId, request.resource.data.pacienteUid, request.resource.data.fecha, request.resource.data.horario);
+      allow create: if validAppointment(request.resource.data)
+        && linkedSlot(request.resource.data, turnoId)
+        && linkedPending(request.resource.data, turnoId)
+        && (patientCanCreate(request.resource.data, turnoId) || isActiveAdmin());
 
-      allow update: if signedIn()
-        && resource.data.estado == "pendiente"
-        && request.resource.data.estado in ["cancelado", "atendido"]
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["estado", "actualizadoEn"])
-        && (isAdmin() || resource.data.pacienteUid == request.auth.uid)
-        && !existsAfter(/databases/$(database)/documents/turnosOcupados/$(resource.data.fecha + "_" + resource.data.horario))
-        && (
-          !existsAfter(/databases/$(database)/documents/userTurnosPendientes/$(resource.data.pacienteUid))
-          || getAfter(/databases/$(database)/documents/userTurnosPendientes/$(resource.data.pacienteUid)).data.turnoId != turnoId
-        );
-
-      allow delete: if isAdmin();
+      allow update: if patientCanCancel(turnoId) || adminCanChangeStatus(turnoId);
+      allow delete: if false;
     }
 
     match /turnosOcupados/{slotId} {
-      allow read: if signedIn();
+      allow get, list: if signedIn();
 
       allow create: if signedIn()
-        && request.resource.data.keys().hasAll(["fecha", "horario", "turnoId", "creadoEn"])
-        && slotId == request.resource.data.fecha + "_" + request.resource.data.horario
-        && allowedSlot(request.resource.data.horario)
-        && (isAdmin() || getAfter(/databases/$(database)/documents/turnos/$(request.resource.data.turnoId)).data.pacienteUid == request.auth.uid)
-        && getAfter(/databases/$(database)/documents/turnos/$(request.resource.data.turnoId)).data.fecha == request.resource.data.fecha
-        && getAfter(/databases/$(database)/documents/turnos/$(request.resource.data.turnoId)).data.horario == request.resource.data.horario
-        && !exists(/databases/$(database)/documents/turnos/$(request.resource.data.turnoId));
+        && validSlot(request.resource.data)
+        && slotId == request.resource.data.fecha + '_' + request.resource.data.horario
+        && (request.resource.data.pacienteUid == request.auth.uid || isActiveAdmin())
+        && existsAfter(appointmentPath(request.resource.data.turnoId))
+        && getAfter(appointmentPath(request.resource.data.turnoId)).data.estado == 'pendiente'
+        && getAfter(appointmentPath(request.resource.data.turnoId)).data.pacienteUid == request.resource.data.pacienteUid
+        && getAfter(appointmentPath(request.resource.data.turnoId)).data.inicio == request.resource.data.inicio
+        && existsAfter(pendingPath(request.resource.data.pacienteUid))
+        && getAfter(pendingPath(request.resource.data.pacienteUid)).data.turnoId == request.resource.data.turnoId;
 
       allow update: if false;
-      allow delete: if signedIn()
-        && (isAdmin() || getAfter(/databases/$(database)/documents/turnos/$(resource.data.turnoId)).data.pacienteUid == request.auth.uid)
-        && appointmentIsReleased(resource.data.turnoId);
+      allow delete: if isActiveAdmin()
+        || (resource.data.turnoId is string && ownerCanReleaseSlot(resource.data.turnoId))
+        || legacyOwnerCanReleaseSlot();
     }
 
     match /userTurnosPendientes/{uid} {
-      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow get, list: if signedIn() && (uid == request.auth.uid || isActiveAdmin());
 
-      allow create, update: if signedIn()
-        && (request.auth.uid == uid || isAdmin())
-        && request.resource.data.pacienteUid == uid
-        && getAfter(/databases/$(database)/documents/turnos/$(request.resource.data.turnoId)).data.pacienteUid == uid
-        && getAfter(/databases/$(database)/documents/turnos/$(request.resource.data.turnoId)).data.estado == "pendiente";
+      allow create: if signedIn()
+        && (uid == request.auth.uid || isActiveAdmin())
+        && validPending(uid, request.resource.data)
+        && linkedAppointmentAfter(uid, request.resource.data)
+        && !exists(pendingPath(uid));
+
+      allow update: if signedIn()
+        && (uid == request.auth.uid || isActiveAdmin())
+        && validPending(uid, request.resource.data)
+        && linkedAppointmentAfter(uid, request.resource.data)
+        && request.resource.data.turnoId != resource.data.turnoId
+        && (isActiveAdmin() || pendingPointerMoves(uid, resource.data.turnoId, resource.data));
 
       allow delete: if signedIn()
-        && (request.auth.uid == uid || isAdmin())
-        && appointmentIsReleased(resource.data.turnoId);
+        && (uid == request.auth.uid || isActiveAdmin())
+        && existsAfter(appointmentPath(resource.data.turnoId))
+        && getAfter(appointmentPath(resource.data.turnoId)).data.estado in ['cancelado', 'atendido']
+        && !existsAfter(slotPath(resource.data));
+    }
+
+    match /admins/{uid} {
+      allow get: if signedIn() && uid == request.auth.uid;
+      allow list, create, update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
