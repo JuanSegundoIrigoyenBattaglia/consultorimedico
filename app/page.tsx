@@ -8,14 +8,16 @@ import {
   type User,
 } from "firebase/auth";
 import {
+  Timestamp,
   collection,
   doc,
   getDoc,
   getDocs,
   query,
+  runTransaction,
+  serverTimestamp,
   where,
 } from "firebase/firestore";
-import { getFunctions, httpsCallable } from "firebase/functions";
 import { getFirebaseServices } from "../lib/firebase";
 
 const timeSlots = [
@@ -32,6 +34,7 @@ const timeSlots = [
   "17:00",
   "17:30",
 ];
+const privacyPolicyVersion = "2026-12-02";
 
 type AppointmentStatus = "pendiente" | "atendido" | "cancelado";
 
@@ -45,6 +48,8 @@ type Appointment = {
   pacienteEmail: string;
   pacienteUid: string;
   estado: AppointmentStatus;
+  inicio?: Timestamp;
+  actualizadoEn?: Timestamp;
 };
 
 type StatusMessage = {
@@ -219,22 +224,70 @@ export default function Home() {
     setIsSubmitting(true);
 
     try {
-      const { app } = getFirebaseServices();
-      const functions = getFunctions(app);
-      const payload = {
+      const { db } = getFirebaseServices();
+      const inicio = getAppointmentStart(formData.fecha, formData.horario);
+      const appointmentRef = doc(collection(db, "turnos"));
+      const slotRef = doc(db, "turnosOcupados", `${formData.fecha}_${formData.horario}`);
+      const pendingRef = doc(db, "userTurnosPendientes", user.uid);
+      const appointmentData = {
         nombre: formData.nombre.trim(),
         telefono: formData.telefono.trim(),
         fecha: formData.fecha,
         horario: formData.horario,
+        inicio,
         aceptaPrivacidad: formData.aceptaPrivacidad,
+        aceptaPrivacidadVersion: privacyPolicyVersion,
+        consentimientoEn: serverTimestamp(),
+        pacienteEmail: user.email || "",
+        pacienteUid: user.uid,
+        estado: "pendiente" as const,
+        creadoEn: serverTimestamp(),
       };
-      if (editingAppointment) {
-        const modifyAppointment = httpsCallable(functions, "modificarTurno");
-        await modifyAppointment({ ...payload, turnoId: editingAppointment.id });
-      } else {
-        const reserveAppointment = httpsCallable(functions, "reservarTurno");
-        await reserveAppointment(payload);
-      }
+
+      await runTransaction(db, async (transaction) => {
+        const pendingSnapshot = await transaction.get(pendingRef);
+
+        if (editingAppointment) {
+          const oldAppointmentRef = doc(db, "turnos", editingAppointment.id);
+          const oldSlotRef = doc(db, "turnosOcupados", `${editingAppointment.fecha}_${editingAppointment.horario}`);
+          const [oldAppointmentSnapshot, newSlotSnapshot] = await Promise.all([
+            transaction.get(oldAppointmentRef),
+            transaction.get(slotRef),
+          ]);
+
+          if (!oldAppointmentSnapshot.exists()
+            || oldAppointmentSnapshot.data().pacienteUid !== user.uid
+            || oldAppointmentSnapshot.data().estado !== "pendiente"
+            || !pendingSnapshot.exists()
+            || pendingSnapshot.data().turnoId !== editingAppointment.id) {
+            throw bookingError("failed-precondition", "El turno actual ya no está pendiente. Actualizá tus turnos e intentá de nuevo.");
+          }
+          if (newSlotSnapshot.exists()) {
+            throw bookingError("already-exists", "Ese horario ya se ocupó. Elegí otro horario disponible.");
+          }
+          if (editingAppointment.fecha === formData.fecha && editingAppointment.horario === formData.horario) {
+            throw bookingError("invalid-argument", "Elegí un horario distinto al actual.");
+          }
+
+          transaction.update(oldAppointmentRef, { estado: "cancelado", actualizadoEn: serverTimestamp() });
+          transaction.delete(oldSlotRef);
+          transaction.set(appointmentRef, appointmentData);
+          transaction.set(slotRef, slotRecord(appointmentData, appointmentRef.id));
+          transaction.set(pendingRef, pendingRecord(appointmentData, appointmentRef.id, user.uid));
+        } else {
+          const slotSnapshot = await transaction.get(slotRef);
+          if (slotSnapshot.exists()) {
+            throw bookingError("already-exists", "Ese horario ya está reservado. Elegí otro horario disponible.");
+          }
+          if (pendingSnapshot.exists()) {
+            throw bookingError("failed-precondition", "Ya tenés un turno pendiente. Cancelalo o modificá su horario antes de reservar otro.");
+          }
+
+          transaction.set(appointmentRef, appointmentData);
+          transaction.set(slotRef, slotRecord(appointmentData, appointmentRef.id));
+          transaction.set(pendingRef, pendingRecord(appointmentData, appointmentRef.id, user.uid));
+        }
+      });
 
       setEditingAppointment(null);
       setFormData({
@@ -393,9 +446,29 @@ export default function Home() {
 
     setMyAppointmentsStatus("Actualizando tu turno...");
     try {
-      const { app } = getFirebaseServices();
-      const cancelAppointment = httpsCallable(getFunctions(app), "cancelarTurno");
-      await cancelAppointment({ turnoId: appointment.id });
+      const { db } = getFirebaseServices();
+      const appointmentRef = doc(db, "turnos", appointment.id);
+      const slotRef = doc(db, "turnosOcupados", `${appointment.fecha}_${appointment.horario}`);
+      const pendingRef = doc(db, "userTurnosPendientes", user.uid);
+
+      await runTransaction(db, async (transaction) => {
+        const [appointmentSnapshot, slotSnapshot, pendingSnapshot] = await Promise.all([
+          transaction.get(appointmentRef),
+          transaction.get(slotRef),
+          transaction.get(pendingRef),
+        ]);
+        if (!appointmentSnapshot.exists()
+          || appointmentSnapshot.data().pacienteUid !== user.uid
+          || appointmentSnapshot.data().estado !== "pendiente"
+          || !pendingSnapshot.exists()
+          || pendingSnapshot.data().turnoId !== appointment.id) {
+          throw bookingError("failed-precondition", "El turno ya no está pendiente o no te pertenece.");
+        }
+
+        transaction.update(appointmentRef, { estado: "cancelado", actualizadoEn: serverTimestamp() });
+        if (slotSnapshot.exists()) transaction.delete(slotRef);
+        transaction.delete(pendingRef);
+      });
       await loadMyAppointments(user.uid);
       await loadAvailability();
       setMyAppointmentsStatus("Turno cancelado correctamente.");
@@ -416,9 +489,36 @@ export default function Home() {
     setAdminStatus("Actualizando turno...");
 
     try {
-      const { app } = getFirebaseServices();
-      const manageAppointment = httpsCallable(getFunctions(app), "gestionarTurno");
-      await manageAppointment({ turnoId: appointment.id, action });
+      if (!user || !isAdmin) throw bookingError("permission-denied", "No tenés permisos administrativos.");
+
+      const { db } = getFirebaseServices();
+      const appointmentRef = doc(db, "turnos", appointment.id);
+      const slotRef = doc(db, "turnosOcupados", `${appointment.fecha}_${appointment.horario}`);
+      const pendingRef = doc(db, "userTurnosPendientes", appointment.pacienteUid);
+
+      await runTransaction(db, async (transaction) => {
+        const [appointmentSnapshot, slotSnapshot, pendingSnapshot, adminSnapshot] = await Promise.all([
+          transaction.get(appointmentRef),
+          transaction.get(slotRef),
+          transaction.get(pendingRef),
+          transaction.get(doc(db, "admins", user.uid)),
+        ]);
+        if (!adminSnapshot.exists() || adminSnapshot.data().activo !== true) {
+          throw bookingError("permission-denied", "No tenés permisos administrativos.");
+        }
+        if (!appointmentSnapshot.exists() || appointmentSnapshot.data().estado !== "pendiente") {
+          throw bookingError("failed-precondition", "El turno ya no está pendiente.");
+        }
+
+        transaction.update(appointmentRef, {
+          estado: action === "cancel" ? "cancelado" : "atendido",
+          actualizadoEn: serverTimestamp(),
+        });
+        if (slotSnapshot.exists()) transaction.delete(slotRef);
+        if (pendingSnapshot.exists() && pendingSnapshot.data().turnoId === appointment.id) {
+          transaction.delete(pendingRef);
+        }
+      });
       await loadAdminAppointments();
 
       if (user?.uid === appointment.pacienteUid) {
@@ -440,9 +540,57 @@ export default function Home() {
     if (!user || !adminEdit || adminEdit.turnoId !== appointment.id) return;
     setAdminStatus("Reprogramando turno...");
     try {
-      const { app } = getFirebaseServices();
-      const reschedule = httpsCallable(getFunctions(app), "reprogramarTurnoAdmin");
-      await reschedule({ turnoId: appointment.id, fecha: adminEdit.fecha, horario: adminEdit.horario });
+      if (!user || !isAdmin) throw bookingError("permission-denied", "No tenés permisos administrativos.");
+      validateClientSchedule(adminEdit.fecha, adminEdit.horario);
+
+      const { db } = getFirebaseServices();
+      const appointmentRef = doc(db, "turnos", appointment.id);
+      const replacementRef = doc(collection(db, "turnos"));
+      const oldSlotRef = doc(db, "turnosOcupados", `${appointment.fecha}_${appointment.horario}`);
+      const newSlotRef = doc(db, "turnosOcupados", `${adminEdit.fecha}_${adminEdit.horario}`);
+      const pendingRef = doc(db, "userTurnosPendientes", appointment.pacienteUid);
+      const previousData = Object.fromEntries(
+        Object.entries(appointment).filter(([key]) => key !== "id" && key !== "actualizadoEn"),
+      ) as Omit<Appointment, "id">;
+      const replacementData = {
+        ...previousData,
+        fecha: adminEdit.fecha,
+        horario: adminEdit.horario,
+        inicio: getAppointmentStart(adminEdit.fecha, adminEdit.horario),
+        estado: "pendiente" as const,
+        creadoEn: serverTimestamp(),
+      };
+
+      await runTransaction(db, async (transaction) => {
+        const [adminSnapshot, appointmentSnapshot, pendingSnapshot, newSlotSnapshot] = await Promise.all([
+          transaction.get(doc(db, "admins", user.uid)),
+          transaction.get(appointmentRef),
+          transaction.get(pendingRef),
+          transaction.get(newSlotRef),
+        ]);
+        const oldSlotSnapshot = await transaction.get(oldSlotRef);
+        if (!adminSnapshot.exists() || adminSnapshot.data().activo !== true) {
+          throw bookingError("permission-denied", "No tenés permisos administrativos.");
+        }
+        if (!appointmentSnapshot.exists()
+          || appointmentSnapshot.data().estado !== "pendiente"
+          || !pendingSnapshot.exists()
+          || pendingSnapshot.data().turnoId !== appointment.id) {
+          throw bookingError("failed-precondition", "No se encontró el turno pendiente actual.");
+        }
+        if (newSlotSnapshot.exists()) {
+          throw bookingError("already-exists", "Ese horario ya está ocupado. Elegí otro.");
+        }
+        if (appointment.fecha === adminEdit.fecha && appointment.horario === adminEdit.horario) {
+          throw bookingError("invalid-argument", "Elegí un horario distinto al actual.");
+        }
+
+        transaction.update(appointmentRef, { estado: "cancelado", actualizadoEn: serverTimestamp() });
+        if (oldSlotSnapshot.exists()) transaction.delete(oldSlotRef);
+        transaction.set(replacementRef, replacementData);
+        transaction.set(newSlotRef, slotRecord(replacementData, replacementRef.id));
+        transaction.set(pendingRef, pendingRecord(replacementData, replacementRef.id, appointment.pacienteUid));
+      });
       setAdminEdit(null);
       await loadAdminAppointments();
       if (user.uid === appointment.pacienteUid) await loadMyAppointments(user.uid);
@@ -853,7 +1001,7 @@ function getFirestoreErrorMessage(error: unknown, context: string) {
 
   if (code === "permission-denied") {
     const messages: Record<string, string> = {
-      appointment: "No se pudo reservar. El horario pudo haberse ocupado recien, ya tenes un turno pendiente o la sesion necesita volver a validarse.",
+      appointment: "Firebase no autorizó guardar el turno. No se reservó; actualizá la página y probá de nuevo.",
       availability: "No se pudo mostrar la disponibilidad. Inicia sesion nuevamente o revisa la configuracion de App Check.",
       admin: "No tenes permisos administrativos para ver los turnos.",
       adminAction: "No tenes permisos para modificar este turno.",
@@ -877,6 +1025,65 @@ function getErrorCode(error: unknown) {
   }
 
   return "";
+}
+
+type AppointmentWriteData = {
+  fecha: string;
+  horario: string;
+  inicio: Timestamp;
+  pacienteUid: string;
+};
+
+function getAppointmentStart(fecha: string, horario: string) {
+  return Timestamp.fromDate(new Date(`${fecha}T${horario}:00-03:00`));
+}
+
+function validateClientSchedule(fecha: string, horario: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha) || !timeSlots.includes(horario)) {
+    throw bookingError("invalid-argument", "Elegí una fecha y un horario válidos.");
+  }
+
+  const parsedDate = new Date(`${fecha}T12:00:00Z`);
+  if (Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== fecha) {
+    throw bookingError("invalid-argument", "La fecha seleccionada no es válida.");
+  }
+  if (fecha < getClinicDateKey()) {
+    throw bookingError("failed-precondition", "La fecha del turno no puede ser anterior a hoy.");
+  }
+
+  const weekday = parsedDate.getUTCDay();
+  if (weekday === 0 || weekday === 6) {
+    throw bookingError("failed-precondition", "El consultorio atiende de lunes a viernes.");
+  }
+  if (fecha === getClinicDateKey() && horario <= getClinicTimeKey()) {
+    throw bookingError("failed-precondition", "Ese horario ya pasó. Elegí uno más tarde.");
+  }
+}
+
+function slotRecord(appointment: AppointmentWriteData, turnoId: string) {
+  return {
+    fecha: appointment.fecha,
+    horario: appointment.horario,
+    inicio: appointment.inicio,
+    turnoId,
+    pacienteUid: appointment.pacienteUid,
+    creadoEn: serverTimestamp(),
+  };
+}
+
+function pendingRecord(appointment: AppointmentWriteData, turnoId: string, uid: string) {
+  return {
+    turnoId,
+    fecha: appointment.fecha,
+    horario: appointment.horario,
+    inicio: appointment.inicio,
+    pacienteUid: uid,
+    creadoEn: serverTimestamp(),
+  };
+}
+
+function bookingError(code: string, message: string) {
+  return Object.assign(new Error(message), { code });
 }
 
 function getClinicDateKey() {
