@@ -1,26 +1,37 @@
-# Consultorio odontologico en Next.js
+# Consultorio odontologico
 
-Migracion de la pagina estatica a Next.js con App Router, Firebase Auth, Firestore y App Check.
+Sitio web con Next.js, Firebase Authentication, Firestore y Cloud Functions.
 
-## Configuracion
+## Desarrollo local
 
-1. Copia `.env.local.example` como `.env.local`.
-2. Completa las variables `NEXT_PUBLIC_FIREBASE_*`.
-3. Si usas App Check, completa `NEXT_PUBLIC_RECAPTCHA_ENTERPRISE_SITE_KEY`.
-4. Instala dependencias con `npm install`.
-5. Levanta el proyecto con `npm run dev`.
+1. Copia `.env.local.example` como `.env.local` y completa las variables `NEXT_PUBLIC_FIREBASE_*`.
+2. Instala dependencias con `npm ci`.
+3. Ejecuta `npm run dev`.
 
 ## Firebase
 
-Usa las mismas colecciones y reglas del proyecto original:
+El proyecto Firebase usado por produccion es `consultoriomedico-65cb8`. La configuracion versionada incluye las reglas de Firestore (`firestore.rules`) y el origen de Functions (`functions/`).
 
-- `turnos`
-- `turnosOcupados`
-- `userTurnosPendientes`
-- `admins`
+Colecciones:
 
-El documento admin debe usar el UID de Firebase Auth como ID y tener:
+- `turnos`: historial de reservas y estados.
+- `turnosOcupados`: bloqueos de horario vinculados a un turno.
+- `userTurnosPendientes`: puntero al unico turno pendiente de cada paciente.
+- `admins`: acceso administrativo, con UID de Auth como ID y `activo: true`.
 
-```text
-activo    boolean    true
+Luego de autenticar Firebase CLI, instala Functions con `npm ci --prefix functions`. Configura los secretos antes del primer deploy:
+
+```sh
+firebase functions:secrets:set BREVO_API_KEY --project consultoriomedico-65cb8
+firebase functions:secrets:set TWILIO_ACCOUNT_SID --project consultoriomedico-65cb8
+firebase functions:secrets:set TWILIO_AUTH_TOKEN --project consultoriomedico-65cb8
+firebase functions:secrets:set TWILIO_WHATSAPP_FROM --project consultoriomedico-65cb8
 ```
+
+Configura `MAIL_FROM_EMAIL` y `MAIL_FROM_NAME` en `functions/.env.consultoriomedico-65cb8` si habilitas Brevo. Despliega las reglas y funciones con:
+
+```sh
+firebase deploy --only firestore:rules,functions --project consultoriomedico-65cb8
+```
+
+El frontend se despliega en Vercel cuando GitHub está conectado; las reglas y Cloud Functions requieren el deploy de Firebase anterior.

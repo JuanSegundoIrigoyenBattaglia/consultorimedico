@@ -4,21 +4,34 @@ const admin = require("firebase-admin");
 
 admin.initializeApp();
 
-exports.enviarConfirmacionTurno = onDocumentCreated("turnos/{turnoId}", async (event) => {
+const notificationSecrets = [
+  "BREVO_API_KEY",
+  "TWILIO_ACCOUNT_SID",
+  "TWILIO_AUTH_TOKEN",
+  "TWILIO_WHATSAPP_FROM"
+];
+
+exports.enviarConfirmacionTurno = onDocumentCreated({
+  document: "turnos/{turnoId}",
+  retry: true,
+  secrets: notificationSecrets
+}, async (event) => {
   const appointment = event.data.data();
 
-  if (appointment.estado !== "pendiente") {
-    return;
-  }
+  if (appointment.estado !== "pendiente") return;
 
   await notifyAppointment({
     appointment,
-    subject: "Turno confirmado",
-    message: `Tu turno fue confirmado para el ${appointment.fecha} a las ${appointment.horario}.`
+    subject: "Reserva de turno",
+    message: `Tu turno quedo reservado para el ${appointment.fecha} a las ${appointment.horario}.`
   });
 });
 
-exports.enviarCancelacionTurno = onDocumentUpdated("turnos/{turnoId}", async (event) => {
+exports.enviarCancelacionTurno = onDocumentUpdated({
+  document: "turnos/{turnoId}",
+  retry: true,
+  secrets: notificationSecrets
+}, async (event) => {
   const before = event.data.before.data();
   const after = event.data.after.data();
 
@@ -54,7 +67,12 @@ async function notifyAppointment({ appointment, subject, message }) {
     return;
   }
 
-  await Promise.allSettled(tasks);
+  const results = await Promise.allSettled(tasks);
+  const failures = results.filter((result) => result.status === "rejected").length;
+  if (failures) {
+    logger.error("Fallaron envios de notificaciones.", { failures, total: tasks.length });
+    throw new Error("NOTIFICATION_DELIVERY_FAILED");
+  }
 }
 
 async function sendEmail({ appointment, subject, message }) {
@@ -86,9 +104,9 @@ async function sendEmail({ appointment, subject, message }) {
 
   if (!response.ok) {
     logger.error("No se pudo enviar email.", {
-      status: response.status,
-      body: await response.text()
+      status: response.status
     });
+    throw new Error("EMAIL_PROVIDER_REJECTED");
   }
 }
 
@@ -99,7 +117,7 @@ async function sendWhatsApp({ appointment, message }) {
   const to = normalizeWhatsAppNumber(appointment.telefono);
 
   if (!to) {
-    logger.warn("Telefono no valido para WhatsApp.", { telefono: appointment.telefono });
+    logger.warn("Telefono no valido para WhatsApp.");
     return;
   }
 
@@ -120,24 +138,28 @@ async function sendWhatsApp({ appointment, message }) {
 
   if (!response.ok) {
     logger.error("No se pudo enviar WhatsApp.", {
-      status: response.status,
-      body: await response.text()
+      status: response.status
     });
+    throw new Error("WHATSAPP_PROVIDER_REJECTED");
   }
 }
 
 function normalizeWhatsAppNumber(phone) {
-  const digits = String(phone || "").replace(/\D/g, "");
+  let digits = String(phone || "").replace(/\D/g, "");
+  if (!digits) return "";
 
-  if (!digits) {
-    return "";
+  if (digits.startsWith("549") && digits.length === 13) return `+${digits}`;
+
+  digits = digits.replace(/^54/, "");
+  digits = digits.replace(/^0/, "");
+  // Locally dialed Buenos Aires mobiles commonly include 0 + 11 + 15.
+  digits = digits.replace(/^(11)15(?=\d{8}$)/, "$1");
+
+  if (/^\d{10}$/.test(digits)) {
+    return `+549${digits}`;
   }
 
-  if (digits.startsWith("54")) {
-    return `+${digits}`;
-  }
-
-  return `+54${digits}`;
+  return "";
 }
 
 function escapeHtml(value = "") {
